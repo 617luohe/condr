@@ -375,6 +375,26 @@ impl Condr {
             .zoomed_pane(tab)
             .map(PaneLayout::Pane)
             .unwrap_or(tab_layout);
+        let team_tab_panes: HashSet<_> = tab.panes().iter().map(condr_core::Pane::id).collect();
+        let team_terminal_panes: HashSet<_> = tab
+            .panes()
+            .iter()
+            .filter(|pane| pane.is_terminal())
+            .map(condr_core::Pane::id)
+            .collect();
+        let team_runs: Vec<_> = if self.remembered.auto_arrange_team_panes
+            && connection.zoomed_pane(tab).is_none()
+            && connection.pending_layouts.layout(tab_id).is_none()
+        {
+            connection
+                .device_teams
+                .logs
+                .values()
+                .filter_map(|log| log.run.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
         for (pane_id, viewer) in viewers {
             match viewer {
                 Viewer::Diff { path } => self.sync_diff_view(key, _workspace_id, pane_id, path, cx),
@@ -448,20 +468,16 @@ impl Condr {
                 (window.viewport_size().height - workspace_title_bar_height(cx)).max(px(1.)),
             )
         });
-        let auto_projection = (self.remembered.auto_arrange_team_panes
-            && connection.zoomed_pane(tab).is_none()
-            && connection.pending_layouts.layout(tab_id).is_none())
-        .then(|| {
-            connection
-                .device_teams
-                .logs
-                .values()
-                .filter_map(|log| log.run.as_ref())
-                .find_map(|run| {
-                    projected_team_layout(&session_layout, tab, session, run, available_size)
-                })
-        })
-        .flatten();
+        let auto_projection = team_runs.iter().find_map(|run| {
+            projected_team_layout(
+                &session_layout,
+                _workspace_id,
+                &team_tab_panes,
+                &team_terminal_panes,
+                run,
+                available_size,
+            )
+        });
         let (layout, auto_projected) = match auto_projection {
             Some(layout) => (layout, true),
             None => (session_layout, false),
@@ -932,31 +948,28 @@ fn collect_layout_ratios(layout: &PaneLayout, ratios: &mut Vec<f32>) {
 /// in the member area so they cannot reduce the Leader below 65%.
 fn projected_team_layout(
     layout: &PaneLayout,
-    tab: &Tab,
-    session: &Session,
+    workspace_id: WorkspaceId,
+    tab_panes: &HashSet<PaneId>,
+    terminal_panes: &HashSet<PaneId>,
     run: &condr_core::TeamRunStatus,
     available_size: Size<Pixels>,
 ) -> Option<PaneLayout> {
     let mut leaves = Vec::new();
     collect_layout_panes(layout, &mut leaves);
-    let first_pane = *leaves.first()?;
-    let workspace = session.workspace_for_pane(first_pane)?;
-    if workspace.id() != run.workspace {
+    leaves.first()?;
+    if workspace_id != run.workspace {
         return None;
     }
 
     let members_in_tab: Vec<_> = run
         .members
         .iter()
-        .filter(|member| tab.panes().iter().any(|pane| pane.id() == member.pane))
+        .filter(|member| tab_panes.contains(&member.pane))
         .collect();
     if members_in_tab.is_empty()
-        || members_in_tab.iter().any(|member| {
-            session
-                .pane(member.pane)
-                .is_none_or(|pane| !pane.is_terminal())
-                || !leaves.contains(&member.pane)
-        })
+        || members_in_tab
+            .iter()
+            .any(|member| !terminal_panes.contains(&member.pane) || !leaves.contains(&member.pane))
     {
         return None;
     }

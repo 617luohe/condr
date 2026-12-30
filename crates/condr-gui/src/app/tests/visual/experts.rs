@@ -9,8 +9,8 @@ use condr_core::protocol::{
     TeamRunResponse, TeamStart, WorkspaceQuery, kind,
 };
 use condr_core::{
-    Delivery, DeliveryState, MemberStatus, Role, RunAction, RunTarget, Team, TeamLogEntry,
-    TeamLogEvent, TeamLogUpdate, TeamMessage, TeamRunId, TeamRunStatus, Viewer,
+    Delivery, DeliveryState, MemberStatus, PaneLayout, Role, RunAction, RunTarget, Team,
+    TeamLogEntry, TeamLogEvent, TeamLogUpdate, TeamMessage, TeamRunId, TeamRunStatus, Viewer,
 };
 
 fn experts_gui(
