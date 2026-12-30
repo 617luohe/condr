@@ -579,6 +579,7 @@ impl Condr {
                                         } else if let Some(pane) =
                                             dragged.downcast_ref::<super::dock::DraggedPane>()
                                             && pane.key == key
+                                            && !this.pane_is_auto_projected(key, pane.pane_id)
                                         {
                                             this.drop_target = None;
                                             this.send_layout_to(

@@ -59,6 +59,8 @@ pub(super) struct GuiState {
     /// The Agent last chosen for a Chat, which a new one gets where it is installed
     /// (ADR 0115).
     pub chat_agent: Option<AgentKind>,
+    /// Whether Team Panes should be arranged automatically when their layout changes.
+    pub auto_arrange_team_panes: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -373,6 +375,8 @@ mod wire {
         first_run_shown: bool,
         #[prost(string, optional, tag = "18")]
         chat_agent: Option<String>,
+        #[prost(bool, tag = "19")]
+        auto_arrange_team_panes: bool,
     }
 
     /// Git Graph's dividers (ADR 0081), in logical pixels.
@@ -638,6 +642,7 @@ mod wire {
                 rerun_without_asking: state.rerun_without_asking,
                 first_run_shown: state.first_run_shown,
                 chat_agent: state.chat_agent.map(|agent| agent.id().to_owned()),
+                auto_arrange_team_panes: state.auto_arrange_team_panes,
                 servers: state
                     .servers
                     .iter()
@@ -783,6 +788,7 @@ mod wire {
                 chat_agent: state
                     .chat_agent
                     .and_then(|id| AgentKind::ALL.into_iter().find(|agent| agent.id() == id)),
+                auto_arrange_team_panes: state.auto_arrange_team_panes,
                 servers: state
                     .servers
                     .into_iter()
@@ -847,6 +853,11 @@ mod wire {
 }
 
 impl Condr {
+    pub(super) fn set_auto_arrange_team_panes(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.remember(cx, |state| state.auto_arrange_team_panes = enabled);
+        cx.notify();
+    }
+
     /// Changes a choice the state file keeps and nothing else holds live (ADR 0023), and
     /// has it written.
     pub(super) fn remember(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut GuiState)) {
@@ -956,6 +967,7 @@ impl Condr {
             rerun_without_asking: self.remembered.rerun_without_asking,
             first_run_shown: self.remembered.first_run_shown,
             chat_agent: self.remembered.chat_agent,
+            auto_arrange_team_panes: self.remembered.auto_arrange_team_panes,
         }
     }
 
@@ -1105,6 +1117,7 @@ mod tests {
             },
             rerun_without_asking: true,
             first_run_shown: true,
+            auto_arrange_team_panes: true,
             tasks_open: true,
             tasks: super::super::tasks::TasksPrefs {
                 layout: super::super::tasks::TasksLayout::List,
@@ -1206,6 +1219,7 @@ mod tests {
         let bytes = state.to_bytes().unwrap();
         assert_eq!(GuiState::from_bytes(&bytes).unwrap(), state);
         assert_eq!(GuiState::read(None), GuiState::default());
+        assert!(!GuiState::default().auto_arrange_team_panes);
         assert!(GuiState::from_bytes(b"not a state").is_err());
 
         let directory = std::env::temp_dir().join(format!(

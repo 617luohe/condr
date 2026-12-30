@@ -16,6 +16,9 @@ pub(super) struct DockSurface {
     /// The layout the Kit holds: the one Condr last gave it, or the one the person dragged
     /// it to; `None` has the next rebuild give it one whatever it is.
     pub(super) installed: Option<PaneLayout>,
+    /// Whether this surface currently displays a client-local Team layout projection.
+    /// Split-handle changes on a projected layout must not be sent to the Server.
+    pub(super) auto_projected: bool,
     /// `set_center` calls whose `LayoutChanged` the Kit has yet to echo, which are not the
     /// person's.
     pub(super) programmatic_layout_events: usize,
@@ -393,7 +396,7 @@ impl Condr {
             connection_key: key,
             tab_id,
         };
-        let layout = self
+        let session_layout = self
             .connection(key)
             .and_then(|connection| connection.pending_layouts.layout(tab_id))
             .cloned()
@@ -445,6 +448,24 @@ impl Condr {
                 (window.viewport_size().height - workspace_title_bar_height(cx)).max(px(1.)),
             )
         });
+        let auto_projection = (self.remembered.auto_arrange_team_panes
+            && connection.zoomed_pane(tab).is_none()
+            && connection.pending_layouts.layout(tab_id).is_none())
+        .then(|| {
+            connection
+                .device_teams
+                .logs
+                .values()
+                .filter_map(|log| log.run.as_ref())
+                .find_map(|run| {
+                    projected_team_layout(&session_layout, tab, session, run, available_size)
+                })
+        })
+        .flatten();
+        let (layout, auto_projected) = match auto_projection {
+            Some(layout) => (layout, true),
+            None => (session_layout, false),
+        };
 
         self.dock_surfaces.entry(surface_key).or_insert_with(|| {
             let area = cx.new(|cx| {
@@ -463,6 +484,7 @@ impl Condr {
                 _subscription: subscription,
                 pane_ids: HashSet::new(),
                 installed: None,
+                auto_projected: false,
                 programmatic_layout_events: 0,
                 keyboard_pane: None,
                 #[cfg(feature = "test-support")]
@@ -500,6 +522,7 @@ impl Condr {
         self.window_view_mut(window).dock_surface = Some(surface_key);
         let needs_rebuild = self.dock_surfaces.get(&surface_key).is_none_or(|surface| {
             surface.installed.as_ref() != Some(&layout)
+                || surface.auto_projected != auto_projected
                 || target_size.is_some_and(|target_size| {
                     (target_size.width - available_size.width).abs() > px(1.)
                         || (target_size.height - available_size.height).abs() > px(1.)
@@ -528,12 +551,14 @@ impl Condr {
                 .get_mut(&surface_key)
                 .expect("Dock surface was installed");
             surface.installed = Some(layout);
+            surface.auto_projected = auto_projected;
             #[cfg(feature = "test-support")]
             {
                 surface.layout_size = Some(available_size);
                 self.dock_rebuild_count += 1;
             }
         }
+
         if retargeted || needs_rebuild {
             self.dock_surfaces
                 .get_mut(&surface_key)
@@ -616,9 +641,17 @@ impl Condr {
         }
     }
 
+    pub(super) fn pane_is_auto_projected(&self, key: ConnectionKey, pane_id: PaneId) -> bool {
+        self.dock_surfaces.iter().any(|(surface_key, surface)| {
+            surface_key.connection_key == key
+                && surface.auto_projected
+                && surface.pane_ids.contains(&pane_id)
+        })
+    }
+
     /// A Pane header dropped on another Pane: an edge splits that Pane and puts the
-    /// dragged one on that side, the centre swaps the two. The Server owns the result;
-    /// the Dock is rebuilt when it confirms, as after any Layout command.
+    /// dragged one on that side, the centre swaps the two. Automatic Team projections
+    /// ignore drops because their Dock tree is client-local and rebuilt from run status.
     fn on_dock_drag_drop(
         &mut self,
         surface_key: DockSurfaceKey,
@@ -627,6 +660,28 @@ impl Condr {
         target: &DockDropTarget,
         cx: &mut Context<Self>,
     ) {
+        let target_projected = self
+            .dock_surfaces
+            .get(&surface_key)
+            .is_some_and(|surface| surface.auto_projected);
+        let source_pane_projected = item
+            .value()
+            .downcast_ref::<DraggedPane>()
+            .is_some_and(|dragged| self.pane_is_auto_projected(dragged.key, dragged.pane_id));
+        let source_tab_projected = item
+            .value()
+            .downcast_ref::<super::workspace::DraggedTab>()
+            .is_some_and(|tab| {
+                self.dock_surfaces
+                    .get(&DockSurfaceKey {
+                        connection_key: tab.key,
+                        tab_id: tab.tab_id,
+                    })
+                    .is_some_and(|surface| surface.auto_projected)
+            });
+        if target_projected || source_pane_projected || source_tab_projected {
+            return;
+        }
         let node = target.node();
         let placement = target.placement();
         let key = surface_key.connection_key;
@@ -756,6 +811,9 @@ impl Condr {
             surface.programmatic_layout_events -= 1;
             return;
         }
+        if surface.auto_projected {
+            return;
+        }
         if !self.draws_any(surface_key.connection_key, &[surface_key.tab_id]) {
             return;
         }
@@ -869,6 +927,122 @@ fn collect_layout_ratios(layout: &PaneLayout, ratios: &mut Vec<f32>) {
     }
 }
 
+/// Rebuilds a Team Tab's local Dock tree as a master pane and an equal-area member grid.
+/// Team status identifies the run's panes; other leaves, such as its Team log viewer, stay
+/// in the member area so they cannot reduce the Leader below 65%.
+fn projected_team_layout(
+    layout: &PaneLayout,
+    tab: &Tab,
+    session: &Session,
+    run: &condr_core::TeamRunStatus,
+    available_size: Size<Pixels>,
+) -> Option<PaneLayout> {
+    let mut leaves = Vec::new();
+    collect_layout_panes(layout, &mut leaves);
+    let first_pane = *leaves.first()?;
+    let workspace = session.workspace_for_pane(first_pane)?;
+    if workspace.id() != run.workspace {
+        return None;
+    }
+
+    let members_in_tab: Vec<_> = run
+        .members
+        .iter()
+        .filter(|member| tab.panes().iter().any(|pane| pane.id() == member.pane))
+        .collect();
+    if members_in_tab.is_empty()
+        || members_in_tab.iter().any(|member| {
+            session
+                .pane(member.pane)
+                .is_none_or(|pane| !pane.is_terminal())
+                || !leaves.contains(&member.pane)
+        })
+    {
+        return None;
+    }
+
+    let leader = members_in_tab
+        .iter()
+        .find(|member| member.leader)
+        .map(|member| member.pane);
+    team_layout_projection(&leaves, leader, available_size)
+}
+
+fn team_layout_projection(
+    leaves: &[PaneId],
+    leader: Option<PaneId>,
+    available_size: Size<Pixels>,
+) -> Option<PaneLayout> {
+    if leaves.is_empty() {
+        return None;
+    }
+    if let Some(leader) = leader.filter(|leader| leaves.contains(leader))
+        && leaves.len() > 1
+    {
+        let direction = split_direction_for_size(available_size);
+        let member_size = match direction {
+            SplitDirection::Horizontal => size(available_size.width * 0.35, available_size.height),
+            SplitDirection::Vertical => size(available_size.width, available_size.height * 0.35),
+        };
+        let members: Vec<_> = leaves
+            .iter()
+            .copied()
+            .filter(|pane| *pane != leader)
+            .collect();
+        return Some(PaneLayout::Split {
+            direction,
+            ratio: 0.65,
+            first: Box::new(PaneLayout::Pane(leader)),
+            second: Box::new(balanced_team_layout(&members, member_size)),
+        });
+    }
+    Some(balanced_team_layout(leaves, available_size))
+}
+
+fn split_direction_for_size(area: Size<Pixels>) -> SplitDirection {
+    if area.width >= area.height {
+        SplitDirection::Horizontal
+    } else {
+        SplitDirection::Vertical
+    }
+}
+
+/// Gives every leaf the same area by dividing the rectangle in proportion to Pane count.
+fn balanced_team_layout(panes: &[PaneId], area: Size<Pixels>) -> PaneLayout {
+    if panes.len() == 1 {
+        return PaneLayout::Pane(panes[0]);
+    }
+    let direction = split_direction_for_size(area);
+    let first_count = panes.len() / 2;
+    let ratio = first_count as f32 / panes.len() as f32;
+    let (first_area, second_area) = match direction {
+        SplitDirection::Horizontal => (
+            size(area.width * ratio, area.height),
+            size(area.width * (1.0 - ratio), area.height),
+        ),
+        SplitDirection::Vertical => (
+            size(area.width, area.height * ratio),
+            size(area.width, area.height * (1.0 - ratio)),
+        ),
+    };
+    PaneLayout::Split {
+        direction,
+        ratio,
+        first: Box::new(balanced_team_layout(&panes[..first_count], first_area)),
+        second: Box::new(balanced_team_layout(&panes[first_count..], second_area)),
+    }
+}
+
+fn collect_layout_panes(layout: &PaneLayout, panes: &mut Vec<PaneId>) {
+    match layout {
+        PaneLayout::Pane(pane_id) => panes.push(*pane_id),
+        PaneLayout::Split { first, second, .. } => {
+            collect_layout_panes(first, panes);
+            collect_layout_panes(second, panes);
+        }
+    }
+}
+
 fn collect_layout_pane_ids(layout: &PaneLayout, pane_ids: &mut HashSet<PaneId>) {
     match layout {
         PaneLayout::Pane(pane_id) => {
@@ -892,5 +1066,150 @@ fn collect_dock_ratios(state: &PanelState, ratios: &mut Vec<f32>) {
     }
     for child in &state.children {
         collect_dock_ratios(child, ratios);
+    }
+}
+
+#[cfg(test)]
+mod team_layout_tests {
+    use super::{balanced_team_layout, collect_layout_panes, team_layout_projection};
+    use condr_core::{PaneId, PaneLayout, SplitDirection};
+    use gpui_kit::{px, size};
+    use std::collections::HashMap;
+
+    const TAB_TERMINALS: usize = 6;
+
+    fn contains(layout: &PaneLayout, pane: PaneId) -> bool {
+        match layout {
+            PaneLayout::Pane(id) => *id == pane,
+            PaneLayout::Split { first, second, .. } => {
+                contains(first, pane) || contains(second, pane)
+            }
+        }
+    }
+
+    /// Mirrors Team start: each new member splits the largest Pane, the Leader, to its right.
+    fn split_leader(layout: PaneLayout, leader: PaneId, member: PaneId) -> PaneLayout {
+        match layout {
+            PaneLayout::Pane(pane) if pane == leader => PaneLayout::Split {
+                direction: SplitDirection::Horizontal,
+                ratio: 0.5,
+                first: Box::new(PaneLayout::Pane(leader)),
+                second: Box::new(PaneLayout::Pane(member)),
+            },
+            PaneLayout::Split {
+                direction,
+                ratio,
+                first,
+                second,
+            } if contains(&first, leader) => PaneLayout::Split {
+                direction,
+                ratio,
+                first: Box::new(split_leader(*first, leader, member)),
+                second,
+            },
+            PaneLayout::Split {
+                direction,
+                ratio,
+                first,
+                second,
+            } => PaneLayout::Split {
+                direction,
+                ratio,
+                first,
+                second: Box::new(split_leader(*second, leader, member)),
+            },
+            pane => pane,
+        }
+    }
+
+    fn server_team_tree(terminal_count: usize, team_log: PaneId) -> (PaneLayout, PaneId) {
+        let leader = PaneId::from_u64(1);
+        let mut layout = PaneLayout::Split {
+            direction: SplitDirection::Horizontal,
+            ratio: 0.5,
+            first: Box::new(PaneLayout::Pane(leader)),
+            second: Box::new(PaneLayout::Pane(team_log)),
+        };
+        for id in 2..=terminal_count as u64 {
+            layout = split_leader(layout, leader, PaneId::from_u64(id));
+        }
+        (layout, leader)
+    }
+
+    fn leaf_areas(layout: &PaneLayout) -> HashMap<PaneId, f32> {
+        fn collect(layout: &PaneLayout, area: f32, output: &mut HashMap<PaneId, f32>) {
+            match layout {
+                PaneLayout::Pane(pane) => {
+                    output.insert(*pane, area);
+                }
+                PaneLayout::Split {
+                    ratio,
+                    first,
+                    second,
+                    ..
+                } => {
+                    collect(first, area * ratio, output);
+                    collect(second, area * (1.0 - ratio), output);
+                }
+            }
+        }
+        let mut output = HashMap::new();
+        collect(layout, 1.0, &mut output);
+        output
+    }
+
+    #[test]
+    fn projected_leader_stays_over_sixty_percent_in_the_six_terminal_server_tree() {
+        for terminal_count in 1..=TAB_TERMINALS {
+            let (server_layout, leader) = server_team_tree(terminal_count, PaneId::from_u64(100));
+            let mut leaves = Vec::new();
+            collect_layout_panes(&server_layout, &mut leaves);
+            let projected =
+                team_layout_projection(&leaves, Some(leader), size(px(1600.), px(900.))).unwrap();
+            let areas = leaf_areas(&projected);
+            assert!((areas[&leader] - 0.65).abs() < 0.001);
+            assert_eq!(areas.len(), terminal_count + 1, "Team log leaf is retained");
+            let other_areas: Vec<_> = areas
+                .iter()
+                .filter(|(pane, _)| **pane != leader)
+                .map(|(_, area)| *area)
+                .collect();
+            let expected = 0.35 / other_areas.len() as f32;
+            assert!(
+                other_areas
+                    .iter()
+                    .all(|area| (area - expected).abs() < 0.001)
+            );
+            assert!(areas[&leader] > 0.60);
+        }
+    }
+
+    #[test]
+    fn member_only_tabs_are_equal_area_and_keep_every_leaf() {
+        for count in 1..=TAB_TERMINALS {
+            let panes: Vec<_> = (1..=count as u64).map(PaneId::from_u64).collect();
+            let projected =
+                team_layout_projection(&panes, None, size(px(1200.), px(800.))).unwrap();
+            let areas = leaf_areas(&projected);
+            let expected = 1.0 / count as f32;
+            assert_eq!(areas.len(), count);
+            assert!(
+                panes
+                    .iter()
+                    .all(|pane| (areas[pane] - expected).abs() < 0.001)
+            );
+        }
+    }
+
+    #[test]
+    fn a_one_pane_run_needs_no_split() {
+        let leader = PaneId::from_u64(1);
+        let projected =
+            team_layout_projection(&[leader], Some(leader), size(px(1200.), px(800.))).unwrap();
+        assert_eq!(projected, PaneLayout::Pane(leader));
+        assert_eq!(
+            balanced_team_layout(&[leader], size(px(1200.), px(800.))),
+            projected
+        );
     }
 }

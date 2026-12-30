@@ -761,6 +761,31 @@ fn what_a_new_tab_opens_is_a_setting_on_the_terminal_and_chat_page() {
 }
 
 #[test]
+fn automatic_team_pane_arrangement_is_a_persisted_terminal_setting() {
+    let _serial_guard = acquire_visual_test_lock();
+    let mut cx = TestAppContext::single();
+    cx.update(gpui_kit::init);
+    let (view, window, _server) = connected_condr(&mut cx);
+    assert!(!window.read(|app| view.read(app).remembered.auto_arrange_team_panes));
+
+    let settings_button = window.debug_bounds("open-settings").unwrap();
+    window.simulate_click(settings_button.center(), Modifiers::default());
+    window.run_until_parked();
+    let settings_view = window.read(|app| view.read(app).settings.clone().unwrap());
+    window
+        .update(|_, cx| select_settings_page(&settings_view, SettingsPageId::TerminalAndChat, cx));
+    window.update(|window, cx| _ = window.draw(cx));
+
+    let switch = window
+        .debug_bounds("auto-arrange-team-panes")
+        .expect("the automatic Team Pane arrangement switch should render");
+    window.simulate_click(switch.center(), Modifiers::default());
+    window.run_until_parked();
+    assert!(window.read(|app| view.read(app).remembered.auto_arrange_team_panes));
+    assert!(window.read(|app| view.read(app).collect_state().auto_arrange_team_panes));
+}
+
+#[test]
 fn the_terminal_settings_controls_drive_the_preferences_and_reset() {
     let _serial_guard = acquire_visual_test_lock();
     let mut cx = TestAppContext::single();

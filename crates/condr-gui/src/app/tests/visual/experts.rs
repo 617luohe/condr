@@ -5,12 +5,12 @@ use super::tasks::{answered, capture};
 use super::*;
 use crate::app::experts::Shown;
 use condr_core::protocol::{
-    Answer, Call, Failure, Request, TeamMemberStarted, TeamRequest, TeamResponse, TeamStart,
-    WorkspaceQuery, kind,
+    Answer, Call, Failure, Request, TeamMemberStarted, TeamRequest, TeamResponse, TeamRunRequest,
+    TeamRunResponse, TeamStart, WorkspaceQuery, kind,
 };
 use condr_core::{
-    Delivery, DeliveryState, MemberStatus, Role, Team, TeamLogEntry, TeamLogEvent, TeamLogUpdate,
-    TeamMessage, TeamRunId, TeamRunStatus, Viewer,
+    Delivery, DeliveryState, MemberStatus, Role, RunAction, RunTarget, Team, TeamLogEntry,
+    TeamLogEvent, TeamLogUpdate, TeamMessage, TeamRunId, TeamRunStatus, Viewer,
 };
 
 fn experts_gui(
@@ -642,6 +642,196 @@ fn the_team_log_viewer_follows_its_workspaces_run() {
     assert!(wait_until(window, |window| {
         window.read(|app| view.read(app).presented().unwrap().3) == terminal_tab
     }));
+}
+
+/// Closing a Member removes it from the live run, and the Team log can start a fresh Pane
+/// for that Role. The Role remains addable while the run has capacity.
+#[test]
+fn the_team_log_reopens_a_closed_member_in_the_same_role() {
+    let name = "the_team_log_reopens_a_closed_member_in_the_same_role";
+    super::stand_in::with_stand_in(module_path!(), name, |root| {
+        let _serial_guard = acquire_visual_test_lock();
+        let mut cx = TestAppContext::single();
+        let (server, endpoint) = start_server();
+        let mut cli = ClientConnection::connect_overview(&endpoint, "team-log-test").unwrap();
+        let (view, window, _server) = super::stand_in::gui(&mut cx, server, endpoint);
+        let Ok(Ok(TeamResponse::SetTeam(_))) = cli.team(TeamRequest::SetTeam(pair())) else {
+            panic!("the Server keeps the test Team");
+        };
+        let work = root.join("work");
+        super::stand_in::new_workspace(window, &view, &work);
+        super::stand_in::wait_for_panes(window, &view, |panes| panes.len() == 1);
+        let workspace = window.read(|app| view.read(app).presented().unwrap().2);
+
+        let started = cli
+            .team(TeamRequest::StartTeam(TeamStart {
+                team: "pair".into(),
+                workspace: Some(workspace),
+                message: None,
+                caller: None,
+            }))
+            .unwrap()
+            .unwrap();
+        let (run, leader_pane, leader_tab) = match started {
+            TeamResponse::StartTeam(started) => (started.run, started.member.pane, started.tab),
+            other => panic!("unexpected Team start response {other:?}"),
+        };
+        let added = cli
+            .team(TeamRequest::ActOnTeamRun(TeamRunRequest {
+                target: RunTarget::Run(run),
+                caller: None,
+                action: RunAction::AddMember {
+                    role: "dev".into(),
+                    message: None,
+                },
+            }))
+            .unwrap()
+            .unwrap();
+        let old_member = match added {
+            TeamResponse::ActOnTeamRun(TeamRunResponse::Member(started)) => started.member,
+            other => panic!("unexpected AddMember response {other:?}"),
+        };
+        let old_pane = old_member.pane;
+
+        assert!(wait_until(window, |window| {
+            draw(window);
+            window.read(|app| {
+                view.read(app)
+                    .connection(1)
+                    .and_then(|connection| connection.device_teams.logs.get(&workspace))
+                    .and_then(|log| log.run.as_ref())
+                    .is_some_and(|run| run.members.iter().any(|member| member.pane == old_pane))
+            })
+        }));
+        let selected = window.update(|window, cx| {
+            view.update(cx, |this, cx| this.select_pane(1, leader_pane, window, cx))
+        });
+        assert!(selected, "the GUI can show the Team Leader tab");
+        assert!(wait_until(window, |window| {
+            draw(window);
+            window.read(|app| {
+                view.read(app)
+                    .presented()
+                    .is_some_and(|(_, _, _, tab_id)| tab_id == leader_tab)
+            }) && window.debug_bounds("team-log-add-role-dev").is_some()
+        }));
+        let (leader_layout, tab_panes) = window.read(|app| {
+            let condr = view.read(app);
+            let session = condr.active_session().unwrap();
+            let tab = session.tab(leader_tab).unwrap();
+            (
+                tab.layout().unwrap().clone(),
+                tab.panes()
+                    .iter()
+                    .map(|pane| pane.id())
+                    .collect::<std::collections::HashSet<_>>(),
+            )
+        });
+        let team_log_pane = window.read(|app| {
+            let condr = view.read(app);
+            condr
+                .active_session()
+                .unwrap()
+                .tab(leader_tab)
+                .unwrap()
+                .panes()
+                .iter()
+                .find(|pane| pane.viewer() == Some(&Viewer::TeamLog))
+                .map(condr_core::Pane::id)
+                .expect("the Leader's Tab contains the Team log viewer")
+        });
+        let surface_key = DockSurfaceKey {
+            connection_key: 1,
+            tab_id: leader_tab,
+        };
+        assert!(window.read(|app| { !view.read(app).dock_surfaces[&surface_key].auto_projected }));
+        window.update(|_, cx| {
+            view.update(cx, |this, cx| this.set_auto_arrange_team_panes(true, cx));
+        });
+        assert!(wait_until(window, |window| {
+            draw(window);
+            window.read(|app| {
+                let condr = view.read(app);
+                let surface = &condr.dock_surfaces[&surface_key];
+                surface.auto_projected
+                    && matches!(surface.installed.as_ref(), Some(PaneLayout::Split { ratio, .. }) if (*ratio - 0.65).abs() < 0.001)
+            })
+        }));
+        window.read(|app| {
+            let condr = view.read(app);
+            let surface = &condr.dock_surfaces[&surface_key];
+            assert!(surface.pane_ids.contains(&leader_pane));
+            assert!(surface.pane_ids.contains(&team_log_pane));
+            assert!(tab_panes.is_subset(&surface.pane_ids));
+            assert!(
+                surface
+                    .pane_ids
+                    .iter()
+                    .any(|pane| { *pane != leader_pane && *pane != team_log_pane })
+            );
+            assert!(
+                matches!(leader_layout, PaneLayout::Split { .. }),
+                "the server's nested layout remains separate from the projection"
+            );
+        });
+
+        window.update(|_, cx| {
+            view.update(cx, |this, _| {
+                this.send_layout(LayoutCommand::ClosePane { pane_id: old_pane });
+            });
+        });
+        assert!(wait_until(window, |window| {
+            draw(window);
+            window.read(|app| {
+                let log = view
+                    .read(app)
+                    .connection(1)
+                    .and_then(|connection| connection.device_teams.logs.get(&workspace));
+                log.and_then(|log| log.run.as_ref())
+                    .is_some_and(|run| run.members.iter().all(|member| member.pane != old_pane))
+                    && log.is_some_and(|log| {
+                        log.entries.iter().any(|entry| {
+                            matches!(&entry.event, TeamLogEvent::Left { member } if member == &old_member.name)
+                        })
+                    })
+            })
+        }));
+
+        click_when_drawn(window, "team-log-add-role-dev");
+        let mut new_member = None;
+        assert!(wait_until(window, |window| {
+            draw(window);
+            new_member = window.read(|app| {
+                view.read(app)
+                    .connection(1)
+                    .and_then(|connection| connection.device_teams.logs.get(&workspace))
+                    .and_then(|log| log.run.as_ref())
+                    .and_then(|run| {
+                        run.members
+                            .iter()
+                            .find(|member| member.role == "dev" && member.pane != old_pane)
+                            .cloned()
+                    })
+            });
+            new_member.is_some()
+        }));
+        let new_member = new_member.expect("the Server returns the newly started Member");
+        assert_ne!(new_member.pane, old_pane);
+        assert_eq!(new_member.role, "dev");
+        assert_ne!(new_member.pane, leader_pane);
+        assert!(window.read(|app| {
+            view.read(app)
+                .connection(1)
+                .and_then(ServerConnection::session)
+                .and_then(|session| session.pane(new_member.pane))
+                .is_some()
+        }));
+        assert!(window.debug_bounds("team-log-member-dev-2").is_some());
+        assert!(
+            window.debug_bounds("team-log-add-role-dev").is_some(),
+            "the same Role remains addable until max_members"
+        );
+    });
 }
 
 fn scroll_of(

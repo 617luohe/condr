@@ -62,6 +62,11 @@ settings:
     zh-CN: 新建 Tab 时打开
     zh-TW: 新增 Tab 時開啟
     ja: 新規Tabで開くもの
+  auto_arrange_team_panes:
+    en: Arrange Team Panes automatically
+    zh-CN: 自动排列 Team 面板
+    zh-TW: 自動排列 Team 面板
+    ja: Team の Pane を自動配置
   copy_on_select:
     en: Copy on select
     zh-CN: 选中即复制

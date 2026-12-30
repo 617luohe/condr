@@ -4,8 +4,10 @@
 
 use super::*;
 use crate::app::outbox::Outbox;
-use condr_core::protocol::{Failure, TeamRequest, TeamResponse, WorkspaceQuery, kind};
-use condr_core::{Team, TeamLogEntry, TeamLogUpdate, TeamRunStatus, Viewer};
+use condr_core::protocol::{
+    Failure, TeamRequest, TeamResponse, TeamRunRequest, TeamRunResponse, WorkspaceQuery, kind,
+};
+use condr_core::{RunAction, RunTarget, Team, TeamLogEntry, TeamLogUpdate, TeamRunStatus, Viewer};
 use rust_i18n::t;
 
 /// What a Team request was for, so its answer lands where it belongs.
@@ -18,6 +20,8 @@ pub(in crate::app) enum TeamPurpose {
     Delete(String),
     /// Start on the Experts page.
     Start,
+    /// Add a Member from this Workspace's Team log.
+    AddMember,
 }
 
 /// A watched Workspace's current or last Team run.
@@ -104,6 +108,15 @@ impl DeviceTeams {
             .retain(|workspace, _| workspaces.contains(workspace));
         if self.unsupported {
             return;
+        }
+        if !workspaces.is_empty()
+            && self.listed.is_none()
+            && !self
+                .pending
+                .values()
+                .any(|purpose| matches!(purpose, TeamPurpose::List))
+        {
+            self.send(outbox, TeamRequest::ListTeams(()), TeamPurpose::List);
         }
         for workspace_id in workspaces {
             if self.watches.contains_key(&workspace_id) {
@@ -261,11 +274,56 @@ impl Condr {
             (TeamPurpose::Start, result) => {
                 self.team_started(key, result, cx);
             }
+            (
+                TeamPurpose::AddMember,
+                Ok(TeamResponse::ActOnTeamRun(TeamRunResponse::Member(started))),
+            ) => {
+                let member = started.member;
+                self.in_window(self.main_window(), cx, move |this, window, cx| {
+                    this.select_pane(key, member.pane, window, cx);
+                    for warning in started.warnings {
+                        window.push_notification(Notification::warning(warning), cx);
+                    }
+                });
+            }
+            (TeamPurpose::AddMember, Err(error)) => {
+                self.report_error(t!("experts.request_failed", error = error.message), cx);
+            }
             (_, Err(error)) => {
                 self.report_error(t!("experts.request_failed", error = error.message), cx);
             }
             (_, Ok(_)) => {}
         }
+    }
+
+    /// Adds a Role to the active run shown in its Team log.
+    pub(in crate::app) fn add_team_log_member(
+        &mut self,
+        key: ConnectionKey,
+        run: TeamRunStatus,
+        role: String,
+        cx: &mut Context<Self>,
+    ) {
+        let request = TeamRequest::ActOnTeamRun(TeamRunRequest {
+            target: RunTarget::Run(run.id),
+            caller: None,
+            action: RunAction::AddMember {
+                role,
+                message: None,
+            },
+        });
+        let sent = self.connection_mut(key).and_then(|connection| {
+            connection
+                .device_teams
+                .send(&mut connection.outbox, request, TeamPurpose::AddMember)
+        });
+        if sent.is_none() {
+            let device = self
+                .connection(key)
+                .map_or_else(String::new, |connection| connection.label.clone());
+            self.report_error(t!("experts.not_connected", device = device), cx);
+        }
+        cx.notify();
     }
 }
 

@@ -157,6 +157,7 @@ impl Condr {
                 .iter()
                 .map(|member| self.team_member_chip(key, member, cx)),
         );
+        let add_members = self.team_log_add_member_buttons(key, run, cx);
         let messages = v_flex().gap_4().children(
             entries
                 .iter()
@@ -174,7 +175,8 @@ impl Condr {
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(heading)
-                    .child(members),
+                    .child(members)
+                    .children(add_members),
             )
             .child(
                 div()
@@ -190,6 +192,66 @@ impl Condr {
                     .child(messages),
             )
             .into_any_element()
+    }
+
+    /// Roles that can be added to this still-running Team from its saved definition.
+    fn team_log_add_member_buttons(
+        &self,
+        key: ConnectionKey,
+        run: &TeamRunStatus,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        if run.ended || run.members.len() >= self.team_log_member_limit(key, run) {
+            return Vec::new();
+        }
+        let Some(connection) = self.connection(key) else {
+            return Vec::new();
+        };
+        if connection
+            .device_teams
+            .pending
+            .values()
+            .any(|purpose| matches!(purpose, super::teams::TeamPurpose::AddMember))
+        {
+            return Vec::new();
+        }
+        let Some(team) = connection
+            .device_teams
+            .listed
+            .as_ref()
+            .and_then(|teams| teams.iter().find(|team| team.name == run.team))
+        else {
+            return Vec::new();
+        };
+        let owner = cx.weak_entity();
+        team.roles
+            .iter()
+            .filter(|role| !role.leader)
+            .map(|role| {
+                let name = role.name.clone();
+                let label = t!("team_log.add_role", role = name.clone()).into_owned();
+                let owner = owner.clone();
+                let run = run.clone();
+                let selector = format!("team-log-add-role-{name}");
+                Button::new(SharedString::from(format!("team-log-add-role-{name}")))
+                    .debug_selector(move || selector.clone())
+                    .outline()
+                    .label(label)
+                    .on_click(move |_, _, cx| {
+                        let _ = owner.update(cx, |this, cx| {
+                            this.add_team_log_member(key, run.clone(), name.clone(), cx);
+                        });
+                    })
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    fn team_log_member_limit(&self, key: ConnectionKey, run: &TeamRunStatus) -> usize {
+        self.connection(key)
+            .and_then(|connection| connection.device_teams.listed.as_ref())
+            .and_then(|teams| teams.iter().find(|team| team.name == run.team))
+            .map_or(usize::MAX, |team| team.max_members as usize)
     }
 
     /// A Member as a chip: its Agent, name and state, a crown on the Leader and a count of

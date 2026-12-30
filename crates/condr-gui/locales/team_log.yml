@@ -25,6 +25,11 @@ team_log:
     zh-CN: 进行中
     zh-TW: 執行中
     ja: 実行中
+  add_role:
+    en: 'Add %{role}'
+    zh-CN: '添加 %{role}'
+    zh-TW: '新增 %{role}'
+    ja: '%{role}を追加'
   started_at:
     en: 'started %{time}'
     zh-CN: '%{time} 开始'
